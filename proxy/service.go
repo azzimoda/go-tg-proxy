@@ -59,12 +59,27 @@ func WithPoolRecheck(d time.Duration) Option {
 	return func(s *Service) { s.poolRecheck = d }
 }
 
+// WithBanCooldown sets how long a banned proxy stays out of selection.
+// Defaults to 5 minutes. Ignored when WithFailTracker is used.
+func WithBanCooldown(d time.Duration) Option {
+	return func(s *Service) { s.banCooldown = d }
+}
+
+// WithFailTracker overrides the proxy ban tracker. Defaults to a new tracker
+// with the configured ban cooldown.
+func WithFailTracker(t *FailTracker) Option {
+	return func(s *Service) { s.tracker = t }
+}
+
 // Service keeps a warm pool of latency-checked proxies fetched from a [Source]
 // and hands out the best available one on demand.
 type Service struct {
 	source  Source
 	repo    Repository
 	checker Checker
+
+	tracker     *FailTracker
+	banCooldown time.Duration
 
 	cacheTTL      time.Duration
 	finderWorkers int
@@ -92,6 +107,7 @@ func NewService(source Source, opts ...Option) *Service {
 		source:        source,
 		repo:          NewMemoryRepository(),
 		checker:       TelegramChecker{},
+		banCooldown:   5 * time.Minute,
 		cacheTTL:      defaultCacheTTL,
 		finderWorkers: defaultFinderWorkers,
 		poolSize:      defaultPoolSize,
@@ -100,6 +116,12 @@ func NewService(source Source, opts ...Option) *Service {
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.tracker == nil {
+		s.tracker = NewFailTracker(s.banCooldown)
+	}
+	// Wrap the checker so banned proxies are treated as unavailable by the pool
+	// and by FirstAvailable without callers having to compose checkers.
+	s.checker = BanChecker{Checker: s.checker, Tracker: s.tracker}
 	return s
 }
 
@@ -117,6 +139,55 @@ func (s *Service) Stop() {
 	if s.stopPool != nil {
 		s.stopPool()
 	}
+}
+
+// Ban marks proxyAddr as failed for the cooldown period and returns whether it
+// was newly banned.
+func (s *Service) Ban(proxyAddr string) bool {
+	if s.tracker == nil {
+		return false
+	}
+	return s.tracker.Ban(proxyAddr)
+}
+
+// Unban clears any ban on proxyAddr.
+func (s *Service) Unban(proxyAddr string) {
+	if s.tracker == nil {
+		return
+	}
+	s.tracker.Reset(proxyAddr)
+}
+
+// IsBanned reports whether proxyAddr is currently banned.
+func (s *Service) IsBanned(proxyAddr string) bool {
+	if s.tracker == nil {
+		return false
+	}
+	return s.tracker.IsBanned(proxyAddr)
+}
+
+// Active returns the proxy the bot is currently built with.
+func (s *Service) Active() string {
+	if s.tracker == nil {
+		return ""
+	}
+	return s.tracker.Active()
+}
+
+// SetActive remembers the proxy the bot is currently built with.
+func (s *Service) SetActive(proxyAddr string) {
+	if s.tracker == nil {
+		return
+	}
+	s.tracker.SetActive(proxyAddr)
+}
+
+// Reset clears the ban on proxyAddr and forgets it as the active proxy.
+func (s *Service) Reset(proxyAddr string) {
+	if s.tracker == nil {
+		return
+	}
+	s.tracker.Reset(proxyAddr)
 }
 
 // FirstAvailable returns the best available proxy from the warm pool.
